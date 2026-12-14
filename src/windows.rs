@@ -28,6 +28,11 @@ pub fn install() -> Result<(), String> {
         let exe_path = std::env::current_exe()
             .map_err(|e| format!("Failed to get current exe path: {}", e))?;
 
+        // SYSTEM must not run a program that ordinary users can replace
+        if !exe_path.starts_with(r"C:\Program Files") {
+            return Err(r"run install from a folder under C:\Program Files".into());
+        }
+
         // Add "win-svc" argument to the service command line
         let exe_path_str = exe_path.to_str().ok_or("Invalid exe path")?;
         let cmd_line = format!("\"{}\" win-svc", exe_path_str);

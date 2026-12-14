@@ -285,8 +285,6 @@ impl EmulationProxy {
             self.request_tx
                 .send(ProxyRequest::Input(event, addr))
                 .expect("channel closed");
-        } else {
-            log::warn!("emulation inactive, dropping event: {:?}", event);
         }
     }
 

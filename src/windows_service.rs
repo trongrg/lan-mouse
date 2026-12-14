@@ -460,9 +460,10 @@ fn spawn_session_daemon(
         // which user token (or winlogon token) is used to spawn it
         let config_path = r"C:\ProgramData\lan-mouse\config.toml";
         let command = format!(
-            r#""{}" --config "{}" daemon"#,
+            r#""{}" --config "{}" --cert-path "{}" daemon"#,
             exe_path.display(),
-            config_path
+            config_path,
+            r"C:\ProgramData\lan-mouse\lan-mouse.pem"
         );
 
         log::info!(
