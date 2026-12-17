@@ -175,6 +175,12 @@ impl ListenConfig {
                                 let _ = conn.buffer.write(&buf[..n]).await;
                             }
                         }
+                        // Windows reports an ICMP "port unreachable" caused by an earlier
+                        // send_to one peer as WSAECONNRESET (10054) on the next receive.
+                        // The socket is still good: one lost peer must not end the listener.
+                        Err(Error::Io(ref e)) if e.0.kind() == std::io::ErrorKind::ConnectionReset => {
+                            log::info!("ListenConfig: a peer is gone, still listening: {}", e.0);
+                        }
                         Err(err) => {
                             log::warn!("ListenConfig pconn.recv_from error: {}", err);
                             break;
