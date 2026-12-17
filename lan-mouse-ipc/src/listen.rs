@@ -128,7 +128,17 @@ impl Stream for AsyncFrontendListener {
             let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
             return Poll::Ready(Some(request));
         }
+        // The daemon runs as SYSTEM and this port has no authentication: any local
+        // program could authorize its own key. The port is still bound, to detect a
+        // second instance, but every connection is closed without being read.
+        #[cfg(windows)]
+        while let Poll::Ready(Ok((stream, _))) = self.listener.poll_accept(cx) {
+            log::warn!("local control connection refused");
+            drop(stream);
+        }
+        #[cfg(unix)]
         let mut sync = false;
+        #[cfg(unix)]
         while let Poll::Ready(Ok((stream, _))) = self.listener.poll_accept(cx) {
             let (rx, tx) = tokio::io::split(stream);
             let buf_reader = BufReader::new(rx);
@@ -138,10 +148,10 @@ impl Stream for AsyncFrontendListener {
             self.tx_streams.push(tx);
             sync = true;
         }
+        #[cfg(unix)]
         if sync {
-            Poll::Ready(Some(Ok(FrontendRequest::Sync)))
-        } else {
-            Poll::Pending
+            return Poll::Ready(Some(Ok(FrontendRequest::Sync)));
         }
+        Poll::Pending
     }
 }

@@ -11,10 +11,12 @@ use lan_mouse_cli::CliError;
 #[cfg(feature = "gtk")]
 use lan_mouse_gtk::GtkError;
 use lan_mouse_ipc::{IpcError, IpcListenerCreationError};
+#[cfg(feature = "gtk")]
+use std::process::Child;
 use std::{
     future::Future,
     io,
-    process::{self, Child},
+    process::{self},
 };
 use thiserror::Error;
 use tokio::task::LocalSet;
@@ -41,31 +43,92 @@ enum LanMouseError {
 }
 
 fn main() {
-    // init logging
-    let env = Env::default().filter_or("LAN_MOUSE_LOG_LEVEL", "info");
-    env_logger::init_from_env(env);
+    let config = match config::Config::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error loading config: {e}");
+            process::exit(1);
+        }
+    };
 
-    if let Err(e) = run() {
+    let command = config.command();
+    init_logging(&command);
+
+    if let Err(e) = run(config, command) {
         log::error!("{e}");
         process::exit(1);
     }
 }
 
-fn run() -> Result<(), LanMouseError> {
-    let config = config::Config::new()?;
-    match config.command() {
+fn init_logging(_command: &Option<Command>) {
+    let env = Env::default().filter_or("LAN_MOUSE_LOG_LEVEL", "info");
+
+    // On Windows, log to a file only for the background daemon (no console)
+    // or the Windows service. All other cases (GTK app, CLI, terminal daemon)
+    // log to stderr via the default init below.
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::GetConsoleWindow;
+        let has_console = unsafe { !GetConsoleWindow().is_invalid() };
+
+        let log_file_name = match _command {
+            Some(Command::Daemon) if !has_console => Some("daemon.log"),
+            Some(Command::WinSvc) => Some("winsvc.log"),
+            _ => None,
+        };
+
+        if let Some(name) = log_file_name {
+            let log_dir = std::path::Path::new("C:\\ProgramData\\lan-mouse");
+            let _ = std::fs::create_dir_all(log_dir);
+            let log_path = log_dir.join(name);
+
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                env_logger::Builder::from_env(env)
+                    .format_timestamp_secs()
+                    .target(env_logger::Target::Pipe(Box::new(file)))
+                    .init();
+                return;
+            }
+        }
+    }
+
+    env_logger::init_from_env(env);
+}
+
+fn run(config: Config, command: Option<Command>) -> Result<(), LanMouseError> {
+    match command {
         Some(command) => match command {
             Command::TestEmulation(args) => run_async(emulation_test::run(config, args))?,
             Command::TestCapture(args) => run_async(capture_test::run(config, args))?,
             Command::Cli(cli_args) => run_async(lan_mouse_cli::run(cli_args))?,
-            Command::Daemon => {
-                // if daemon is specified we run the service
-                match run_async(run_service(config)) {
-                    Err(LanMouseError::Service(ServiceError::IpcListen(
-                        IpcListenerCreationError::AlreadyRunning,
-                    ))) => log::info!("service already running!"),
-                    r => r?,
-                }
+            Command::Daemon => match run_async(run_daemon(config)) {
+                Err(LanMouseError::Service(ServiceError::IpcListen(
+                    IpcListenerCreationError::AlreadyRunning,
+                ))) => log::info!("service already running!"),
+                r => r?,
+            },
+            #[cfg(windows)]
+            Command::Install => {
+                lan_mouse::windows::install().map_err(io::Error::other)?;
+            }
+            #[cfg(windows)]
+            Command::Uninstall => {
+                lan_mouse::windows::uninstall().map_err(io::Error::other)?;
+            }
+            #[cfg(windows)]
+            Command::Status => {
+                lan_mouse::windows_service::service_status().map_err(io::Error::other)?;
+            }
+            #[cfg(windows)]
+            Command::WinSvc => {
+                // This starts the Windows service dispatcher
+                lan_mouse::windows_service::run_dispatch().map_err(|e| {
+                    io::Error::other(format!("Failed to start service dispatcher: {e}"))
+                })?;
             }
         },
         None => {
@@ -78,7 +141,7 @@ fn run() -> Result<(), LanMouseError> {
                     log::info!("daemon already running, connecting to existing instance");
                     None
                 } else {
-                    Some(start_service()?)
+                    Some(start_daemon_process()?)
                 };
                 let res = lan_mouse_gtk::run(config::local_commit());
                 if let Some(ref mut service) = service {
@@ -98,7 +161,7 @@ fn run() -> Result<(), LanMouseError> {
             #[cfg(not(feature = "gtk"))]
             {
                 // run daemon if gtk is diabled
-                match run_async(run_service(config)) {
+                match run_async(run_daemon(config)) {
                     Err(LanMouseError::Service(ServiceError::IpcListen(
                         IpcListenerCreationError::AlreadyRunning,
                     ))) => log::info!("service already running!"),
@@ -126,7 +189,8 @@ where
     Ok(runtime.block_on(LocalSet::new().run_until(f))?)
 }
 
-fn start_service() -> Result<Child, io::Error> {
+#[cfg(feature = "gtk")]
+fn start_daemon_process() -> Result<Child, io::Error> {
     let child = process::Command::new(std::env::current_exe()?)
         .args(std::env::args().skip(1))
         .arg("daemon")
@@ -134,13 +198,13 @@ fn start_service() -> Result<Child, io::Error> {
     Ok(child)
 }
 
-async fn run_service(config: Config) -> Result<(), ServiceError> {
+async fn run_daemon(config: Config) -> Result<(), ServiceError> {
     let release_bind = config.release_bind();
     let config_path = config.config_path().to_owned();
     let mut service = Service::new(config).await?;
     log::info!("using config: {config_path:?}");
     log::info!("Press {release_bind:?} to release the mouse");
     service.run().await?;
-    log::info!("service exited!");
+    log::info!("daemon exited!");
     Ok(())
 }
