@@ -344,6 +344,11 @@ impl CaptureTask {
             return self.release_capture(capture).await;
         }
 
+        // the backend gave the pointer back by itself: tell the client
+        if event == CaptureEvent::Released {
+            return self.release_capture(capture).await;
+        }
+
         if event == CaptureEvent::Begin {
             self.event_tx
                 .send(ICaptureEvent::CaptureBegin(handle))
@@ -375,6 +380,7 @@ impl CaptureTask {
 
         let event = match event {
             CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
+            CaptureEvent::Released => unreachable!("handled above"),
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
                 State::WaitingForAck => ProtoEvent::Enter(opposite_pos),

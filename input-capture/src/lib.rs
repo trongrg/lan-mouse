@@ -41,6 +41,9 @@ pub enum CaptureEvent {
     Begin,
     /// input event coming from capture handle
     Input(Event),
+    /// the backend released the capture by itself, e.g. because the
+    /// pointing device disconnected
+    Released,
 }
 
 impl Display for CaptureEvent {
@@ -48,6 +51,7 @@ impl Display for CaptureEvent {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
+            CaptureEvent::Released => write!(f, "capture released"),
         }
     }
 }

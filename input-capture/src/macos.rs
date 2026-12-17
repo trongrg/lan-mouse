@@ -4,9 +4,10 @@ use bitflags::bitflags;
 use core_foundation::{
     base::{CFRelease, TCFType, kCFAllocatorDefault},
     date::CFTimeInterval,
-    number::{CFBooleanRef, kCFBooleanTrue},
-    runloop::{CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes},
-    string::{CFStringCreateWithCString, CFStringRef, kCFStringEncodingUTF8},
+    dictionary::{CFDictionary, CFDictionaryRef},
+    number::{CFBooleanRef, CFNumber, kCFBooleanTrue},
+    runloop::{CFRunLoop, CFRunLoopRef, CFRunLoopSource, kCFRunLoopCommonModes},
+    string::{CFString, CFStringCreateWithCString, CFStringRef, kCFStringEncodingUTF8},
 };
 use core_graphics::{
     base::{CGError, kCGErrorSuccess},
@@ -68,6 +69,22 @@ enum ProducerEvent {
     Grab(Position),
     EventTapDisabled,
     DisplayReconfigured,
+    PointerRemoved,
+}
+
+/// Distance in points between the barrier and the cursor after a
+/// release. Right at the barrier the smallest movement captures again.
+const RELEASE_INSET: f64 = 20.0;
+
+/// where to put the cursor after a capture entered at `enter` is released
+fn release_position(enter: CGPoint, pos: Position) -> CGPoint {
+    let (dx, dy) = match pos {
+        Position::Left => (RELEASE_INSET, 0.0),
+        Position::Right => (-RELEASE_INSET, 0.0),
+        Position::Top => (0.0, RELEASE_INSET),
+        Position::Bottom => (0.0, -RELEASE_INSET),
+    };
+    CGPoint::new(enter.x + dx, enter.y + dy)
 }
 
 impl InputCaptureState {
@@ -147,16 +164,44 @@ impl InputCaptureState {
         CGDisplay::show_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)
     }
 
+    /// Give the pointer back because hardware went away: the remote side
+    /// may never send `Leave`. The entry point can be on a display that
+    /// is gone, so the cursor goes to the center of the main one.
+    /// Returns the position that was captured, if any.
+    fn release_lost(&mut self, reason: &str) -> Option<Position> {
+        let pos = self.current_pos.take()?;
+        log::warn!("releasing capture: {reason}");
+        let main = CGDisplay::main().bounds();
+        let center = CGPoint::new(
+            main.origin.x + main.size.width / 2.0,
+            main.origin.y + main.size.height / 2.0,
+        );
+        if let Err(e) = CGDisplay::warp_mouse_cursor_position(center) {
+            log::warn!("failed to move the cursor: {e:?}");
+        }
+        if let Err(e) = self.show_cursor() {
+            log::warn!("{e}");
+        }
+        Some(pos)
+    }
+
+    /// Returns the position of a capture that was released here and that
+    /// the consumer does not know about yet.
     async fn handle_producer_event(
         &mut self,
         producer_event: ProducerEvent,
-    ) -> Result<(), CaptureError> {
+    ) -> Result<Option<Position>, CaptureError> {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
             ProducerEvent::Release => {
-                if self.current_pos.is_some() {
+                if let Some(pos) = self.current_pos.take() {
+                    if let Some(enter) = self.enter_position {
+                        let target = release_position(enter, pos);
+                        if let Err(e) = CGDisplay::warp_mouse_cursor_position(target) {
+                            log::warn!("failed to move the cursor: {e:?}");
+                        }
+                    }
                     self.show_cursor()?;
-                    self.current_pos = None;
                 }
             }
             ProducerEvent::Grab(pos) => {
@@ -201,9 +246,13 @@ impl InputCaptureState {
                 } else {
                     log::info!("display reconfigured: {:?}", self.bounds);
                 }
+                return Ok(self.release_lost("displays changed"));
+            }
+            ProducerEvent::PointerRemoved => {
+                return Ok(self.release_lost("pointing device disconnected"));
             }
         };
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -592,6 +641,7 @@ fn event_tap_thread(
 ) {
     // Clone now: create_event_tap consumes notify_tx into its closure.
     let display_notify_tx = notify_tx.clone();
+    let pointer_notify_tx = notify_tx.clone();
 
     let _tap = match create_event_tap(client_state, notify_tx, event_tx) {
         Err(e) => {
@@ -619,11 +669,25 @@ fn event_tap_thread(
         );
     }
 
+    let pointer_user_info = Box::into_raw(Box::new(pointer_notify_tx)) as *mut c_void;
+    let hid_manager = unsafe { watch_pointer_removal(pointer_user_info) };
+
     log::debug!("running CFRunLoop...");
     CFRunLoop::run_current();
     log::debug!("event tap thread exiting!...");
 
     unsafe {
+        if !hid_manager.is_null() {
+            IOHIDManagerUnscheduleFromRunLoop(
+                hid_manager,
+                CFRunLoop::get_current().as_concrete_TypeRef(),
+                kCFRunLoopCommonModes,
+            );
+            CFRelease(hid_manager);
+        }
+        drop(Box::from_raw(
+            pointer_user_info as *mut Sender<ProducerEvent>,
+        ));
         CGDisplayRemoveReconfigurationCallback(display_reconfiguration_callback, display_user_info);
         // Reclaim the leaked sender Box so we don't leak a tokio
         // channel sender on every capture create/destroy cycle.
@@ -633,6 +697,51 @@ fn event_tap_thread(
     }
 
     let _ = exit.send(());
+}
+
+/// Call [`pointer_removed_callback`] on the current run loop whenever a
+/// mouse disconnects (unplugged, or taken away by a KVM switch). Returns
+/// the manager, or null on failure. The devices are never opened.
+unsafe fn watch_pointer_removal(user_info: *mut c_void) -> *const c_void {
+    const USAGE_PAGE_GENERIC_DESKTOP: i32 = 1;
+    const USAGE_MOUSE: i32 = 2;
+    let manager = IOHIDManagerCreate(kCFAllocatorDefault as *const c_void, 0);
+    if manager.is_null() {
+        log::warn!("cannot watch for pointing devices being disconnected");
+        return manager;
+    }
+    let matching = CFDictionary::from_CFType_pairs(&[
+        (
+            CFString::from_static_string("DeviceUsagePage"),
+            CFNumber::from(USAGE_PAGE_GENERIC_DESKTOP),
+        ),
+        (
+            CFString::from_static_string("DeviceUsage"),
+            CFNumber::from(USAGE_MOUSE),
+        ),
+    ]);
+    IOHIDManagerSetDeviceMatching(manager, matching.as_concrete_TypeRef() as CFDictionaryRef);
+    IOHIDManagerRegisterDeviceRemovalCallback(manager, pointer_removed_callback, user_info);
+    IOHIDManagerScheduleWithRunLoop(
+        manager,
+        CFRunLoop::get_current().as_concrete_TypeRef(),
+        kCFRunLoopCommonModes,
+    );
+    manager
+}
+
+/// `user_info` is the boxed `Sender<ProducerEvent>` owned by
+/// `event_tap_thread`, valid for as long as its run loop runs.
+extern "C" fn pointer_removed_callback(
+    user_info: *mut c_void,
+    _result: i32,
+    _sender: *mut c_void,
+    _device: *mut c_void,
+) {
+    let sender = unsafe { &*(user_info as *const Sender<ProducerEvent>) };
+    if let Err(e) = sender.blocking_send(ProducerEvent::PointerRemoved) {
+        log::warn!("failed to notify pointing device removal: {e}");
+    }
 }
 
 /// Quartz display-reconfiguration callback. Fires twice per change:
@@ -683,6 +792,7 @@ impl MacOSInputCapture {
         log::info!("Enabling CGEvent tap");
         let event_tap_thread_state = state.clone();
         let event_tap_notify = notify_tx.clone();
+        let lost_tx = event_tx.clone();
         thread::spawn(move || {
             event_tap_thread(
                 event_tap_thread_state,
@@ -703,10 +813,17 @@ impl MacOSInputCapture {
                         let Some(producer_event) = producer_event else {
                             break;
                         };
-                        let mut state = state.lock().await;
-                        state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
-                            log::error!("Failed to handle producer event: {e}");
-                        })
+                        let released = {
+                            let mut state = state.lock().await;
+                            state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
+                                log::error!("Failed to handle producer event: {e}");
+                                None
+                            })
+                        };
+                        // not while holding the lock: the event tap needs it
+                        if let Some(pos) = released {
+                            let _ = lost_tx.send((pos, CaptureEvent::Released)).await;
+                        }
                     }
                     _ = &mut tap_exit_rx => break,
                 }
@@ -852,6 +969,27 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOHIDManagerCreate(allocator: *const c_void, options: u32) -> *const c_void;
+    fn IOHIDManagerSetDeviceMatching(manager: *const c_void, matching: CFDictionaryRef);
+    fn IOHIDManagerRegisterDeviceRemovalCallback(
+        manager: *const c_void,
+        callback: extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
+        context: *mut c_void,
+    );
+    fn IOHIDManagerScheduleWithRunLoop(
+        manager: *const c_void,
+        run_loop: CFRunLoopRef,
+        mode: CFStringRef,
+    );
+    fn IOHIDManagerUnscheduleFromRunLoop(
+        manager: *const c_void,
+        run_loop: CFRunLoopRef,
+        mode: CFStringRef,
+    );
+}
+
 unsafe fn configure_cf_settings() -> Result<(), MacosCaptureCreationError> {
     // When we warp the cursor using CGWarpMouseCursorPosition local events are suppressed for a short time
     // this leeds to the cursor not flowing when crossing back from a clinet, set this to to 0 stops the warp
@@ -895,5 +1033,22 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_moves_away_from_the_barrier() {
+        let at = |pos| {
+            let p = release_position(CGPoint::new(100.0, 100.0), pos);
+            (p.x, p.y)
+        };
+        assert_eq!(at(Position::Left), (100.0 + RELEASE_INSET, 100.0));
+        assert_eq!(at(Position::Right), (100.0 - RELEASE_INSET, 100.0));
+        assert_eq!(at(Position::Top), (100.0, 100.0 + RELEASE_INSET));
+        assert_eq!(at(Position::Bottom), (100.0, 100.0 - RELEASE_INSET));
     }
 }
