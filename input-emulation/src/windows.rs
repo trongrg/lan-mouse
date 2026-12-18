@@ -24,6 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
+use super::mac_keys::{MacKeys, Out};
 use super::{Emulation, EmulationHandle};
 
 // Desktop access rights for input injection
@@ -38,22 +39,16 @@ const DESKTOP_ACCESS_FOR_INPUT: u32 = DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 
-// Linux keycodes for modifier tracking
-const KEY_LEFT_META: u32 = 125;
-const KEY_RIGHT_META: u32 = 126;
-// Linux keycode for L
-const KEY_L: u32 = 38;
-
 pub(crate) struct WindowsEmulation {
     repeat_task: Option<AbortHandle>,
-    meta_pressed: bool,
+    mac_keys: MacKeys,
 }
 
 impl WindowsEmulation {
     pub(crate) fn new() -> Result<Self, WindowsEmulationCreationError> {
         Ok(Self {
             repeat_task: None,
-            meta_pressed: false,
+            mac_keys: MacKeys::default(),
         })
     }
 }
@@ -84,27 +79,25 @@ impl Emulation for WindowsEmulation {
                     key,
                     state,
                 } => {
-                    // Track Meta/Super key state
-                    if key == KEY_LEFT_META || key == KEY_RIGHT_META {
-                        self.meta_pressed = state == 1;
+                    for out in self.mac_keys.map(key, state) {
+                        let (key, state) = match out {
+                            // LockWorkStation() cannot be triggered via SendInput
+                            // (Win+L is a Secure Attention Sequence), so lock directly.
+                            Out::Lock => {
+                                log::info!("Ctrl+Cmd+Q detected, locking workstation");
+                                lock_workstation();
+                                continue;
+                            }
+                            Out::Key(key, state) => (key, state),
+                        };
+                        match state {
+                            // pressed
+                            0 => self.kill_repeat_task(),
+                            1 => self.spawn_repeat_task(key).await,
+                            _ => {}
+                        }
+                        key_event(key, state)
                     }
-
-                    // Intercept Win+L: LockWorkStation() cannot be triggered
-                    // via SendInput because Windows blocks it as a Secure
-                    // Attention Sequence. Instead we lock the session directly.
-                    if key == KEY_L && state == 1 && self.meta_pressed {
-                        log::info!("Win+L detected, locking workstation");
-                        lock_workstation();
-                        return Ok(());
-                    }
-
-                    match state {
-                        // pressed
-                        0 => self.kill_repeat_task(),
-                        1 => self.spawn_repeat_task(key).await,
-                        _ => {}
-                    }
-                    key_event(key, state)
                 }
                 KeyboardEvent::Modifiers { .. } => {}
             },
