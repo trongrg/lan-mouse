@@ -6,6 +6,8 @@ use input_event::{
 
 use async_trait::async_trait;
 use std::ops::BitOrAssign;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 use std::time::Duration;
 use tokio::task::AbortHandle;
 use windows::Win32::System::StationsAndDesktops::{
@@ -25,6 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
 use super::mac_keys::{MacKeys, Out};
+use super::motion_queue::{Item, MotionQueue};
 use super::{Emulation, EmulationHandle};
 
 // Desktop access rights for input injection
@@ -39,7 +42,47 @@ const DESKTOP_ACCESS_FOR_INPUT: u32 = DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 
+/// how long to wait for queued input (key releases) on shutdown
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// what the input thread does besides moving the pointer
+enum Action {
+    Input(INPUT),
+    Lock,
+    /// answer once everything queued before this is done
+    Flush(Sender<()>),
+}
+
+type InputSender = Sender<Item<Action>>;
+
+/// `SendInput` can take several milliseconds while a window is dragged,
+/// longer than the time between two events of a fast mouse. On its own
+/// thread it does not hold up the network, and waiting motion gets merged.
+fn spawn_input_thread() -> InputSender {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for item in MotionQueue::new(rx) {
+            match item {
+                Item::Motion { dx, dy } => rel_mouse(dx, dy),
+                Item::Other(Action::Input(input)) => send_input_safe(input),
+                Item::Other(Action::Lock) => lock_workstation(),
+                Item::Other(Action::Flush(done)) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    tx
+}
+
+fn queue(tx: &InputSender, item: Item<Action>) {
+    if tx.send(item).is_err() {
+        log::error!("input thread is gone");
+    }
+}
+
 pub(crate) struct WindowsEmulation {
+    input_tx: InputSender,
     repeat_task: Option<AbortHandle>,
     mac_keys: MacKeys,
 }
@@ -47,6 +90,7 @@ pub(crate) struct WindowsEmulation {
 impl WindowsEmulation {
     pub(crate) fn new() -> Result<Self, WindowsEmulationCreationError> {
         Ok(Self {
+            input_tx: spawn_input_thread(),
             repeat_task: None,
             mac_keys: MacKeys::default(),
         })
@@ -59,19 +103,22 @@ impl Emulation for WindowsEmulation {
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
-                    rel_mouse(dx as i32, dy as i32);
+                    let (dx, dy) = (dx as i32, dy as i32);
+                    queue(&self.input_tx, Item::Motion { dx, dy });
                 }
                 PointerEvent::Button {
                     time: _,
                     button,
                     state,
-                } => mouse_button(button, state),
+                } => mouse_button(&self.input_tx, button, state),
                 PointerEvent::Axis {
                     time: _,
                     axis,
                     value,
-                } => scroll(axis, value as i32),
-                PointerEvent::AxisDiscrete120 { axis, value } => scroll(axis, value),
+                } => scroll(&self.input_tx, axis, value as i32),
+                PointerEvent::AxisDiscrete120 { axis, value } => {
+                    scroll(&self.input_tx, axis, value)
+                }
             },
             Event::Keyboard(keyboard_event) => match keyboard_event {
                 KeyboardEvent::Key {
@@ -85,7 +132,7 @@ impl Emulation for WindowsEmulation {
                             // (Win+L is a Secure Attention Sequence), so lock directly.
                             Out::Lock => {
                                 log::info!("Ctrl+Cmd+Q detected, locking workstation");
-                                lock_workstation();
+                                queue(&self.input_tx, Item::Other(Action::Lock));
                                 continue;
                             }
                             Out::Key(key, state) => (key, state),
@@ -96,7 +143,7 @@ impl Emulation for WindowsEmulation {
                             1 => self.spawn_repeat_task(key).await,
                             _ => {}
                         }
-                        key_event(key, state)
+                        key_event(&self.input_tx, key, state)
                     }
                 }
                 KeyboardEvent::Modifiers { .. } => {}
@@ -110,7 +157,13 @@ impl Emulation for WindowsEmulation {
 
     async fn destroy(&mut self, _handle: EmulationHandle) {}
 
-    async fn terminate(&mut self) {}
+    async fn terminate(&mut self) {
+        let (done_tx, done_rx) = mpsc::channel();
+        queue(&self.input_tx, Item::Other(Action::Flush(done_tx)));
+        if done_rx.recv_timeout(FLUSH_TIMEOUT).is_err() {
+            log::warn!("queued input was not sent in time");
+        }
+    }
 }
 
 impl WindowsEmulation {
@@ -118,10 +171,11 @@ impl WindowsEmulation {
         // there can only be one repeating key and it's
         // always the last to be pressed
         self.kill_repeat_task();
+        let input_tx = self.input_tx.clone();
         let repeat_task = tokio::task::spawn_local(async move {
             tokio::time::sleep(DEFAULT_REPEAT_DELAY).await;
             loop {
-                key_event(key, 1);
+                key_event(&input_tx, key, 1);
                 tokio::time::sleep(DEFAULT_REPEAT_INTERVAL).await;
             }
         });
@@ -182,19 +236,21 @@ fn send_input_safe(input: INPUT) {
     }
 }
 
-fn send_mouse_input(mi: MOUSEINPUT) {
-    send_input_safe(INPUT {
+fn mouse_input(mi: MOUSEINPUT) -> INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi },
-    });
+    }
 }
 
-fn send_keyboard_input(ki: KEYBDINPUT) {
-    send_input_safe(INPUT {
+fn keyboard_input(ki: KEYBDINPUT) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki },
-    });
+    }
 }
+
+/// only called on the input thread
 fn rel_mouse(dx: i32, dy: i32) {
     let mi = MOUSEINPUT {
         dx,
@@ -204,10 +260,10 @@ fn rel_mouse(dx: i32, dy: i32) {
         time: 0,
         dwExtraInfo: 0,
     };
-    send_mouse_input(mi);
+    send_input_safe(mouse_input(mi));
 }
 
-fn mouse_button(button: u32, state: u32) {
+fn mouse_button(tx: &InputSender, button: u32, state: u32) {
     let dw_flags = match state {
         0 => match button {
             BTN_LEFT => MOUSEEVENTF_LEFTUP,
@@ -240,10 +296,10 @@ fn mouse_button(button: u32, state: u32) {
         time: 0,
         dwExtraInfo: 0,
     };
-    send_mouse_input(mi);
+    queue(tx, Item::Other(Action::Input(mouse_input(mi))));
 }
 
-fn scroll(axis: u8, value: i32) {
+fn scroll(tx: &InputSender, axis: u8, value: i32) {
     // WHEEL is positive up but HWHEEL positive right, like lan-mouse's horizontal axis
     let (event_type, value) = match axis {
         0 => (MOUSEEVENTF_WHEEL, value.saturating_neg()),
@@ -258,10 +314,10 @@ fn scroll(axis: u8, value: i32) {
         time: 0,
         dwExtraInfo: 0,
     };
-    send_mouse_input(mi);
+    queue(tx, Item::Other(Action::Input(mouse_input(mi))));
 }
 
-fn key_event(key: u32, state: u8) {
+fn key_event(tx: &InputSender, key: u32, state: u8) {
     let scancode = match linux_keycode_to_windows_scancode(key) {
         Some(code) => code,
         None => return,
@@ -282,7 +338,7 @@ fn key_event(key: u32, state: u8) {
         time: 0,
         dwExtraInfo: 0,
     };
-    send_keyboard_input(ki);
+    queue(tx, Item::Other(Action::Input(keyboard_input(ki))));
 }
 
 fn linux_keycode_to_windows_scancode(linux_keycode: u32) -> Option<u16> {

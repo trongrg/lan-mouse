@@ -10,6 +10,8 @@ pub use self::error::{EmulationCreationError, EmulationError, InputEmulationErro
 
 #[cfg(any(windows, test))]
 mod mac_keys;
+#[cfg(any(windows, test))]
+mod motion_queue;
 #[cfg(windows)]
 mod windows;
 
