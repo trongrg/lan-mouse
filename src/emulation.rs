@@ -53,6 +53,10 @@ pub(crate) enum EmulationEvent {
     EmulationEnabled,
     /// capture should be released
     ReleaseNotify,
+    /// the system drops the input of this connection
+    InputRefused {
+        addr: SocketAddr,
+    },
     /// peer sent us a Hello with its build commit hash. Used to
     /// populate `client_manager.peer_commit` from the listen side
     /// too — without this, peer-version visibility silently fails
@@ -398,6 +402,10 @@ impl EmulationTask {
                             }
                         };
                         emulation.consume(event, handle).await?;
+                        if emulation.take_refused() {
+                            log::warn!("input is refused here, sending the pointer back to {addr}");
+                            self.event_tx.send(EmulationEvent::InputRefused { addr }).expect("channel closed");
+                        }
                     },
                     ProxyRequest::Remove(addr) => {
                         if let Some(handle) = self.handles.remove(&addr) {

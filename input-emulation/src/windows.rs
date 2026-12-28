@@ -6,15 +6,22 @@ use input_event::{
 
 use async_trait::async_trait;
 use std::ops::BitOrAssign;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 use tokio::task::AbortHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop, OpenInputDesktop,
     SetThreadDesktop,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
@@ -24,7 +31,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, SendInput,
 };
-use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, XBUTTON1, XBUTTON2,
+};
 
 use super::mac_keys::{MacKeys, Out};
 use super::motion_queue::{Item, MotionQueue};
@@ -58,12 +67,19 @@ type InputSender = Sender<Item<Action>>;
 /// `SendInput` can take several milliseconds while a window is dragged,
 /// longer than the time between two events of a fast mouse. On its own
 /// thread it does not hold up the network, and waiting motion gets merged.
-fn spawn_input_thread() -> InputSender {
+/// `refused` is set while Windows drops the motion.
+fn spawn_input_thread(refused: Arc<AtomicBool>) -> InputSender {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for item in MotionQueue::new(rx) {
             match item {
-                Item::Motion { dx, dy } => rel_mouse(dx, dy),
+                Item::Motion { dx, dy } => {
+                    let before = cursor_pos();
+                    rel_mouse(dx, dy);
+                    // a pointer pushed against a screen edge does not move either
+                    let stuck = (dx, dy) != (0, 0) && cursor_pos() == before;
+                    refused.store(stuck && input_is_blocked(), Ordering::Relaxed);
+                }
                 Item::Other(Action::Input(input)) => send_input_safe(input),
                 Item::Other(Action::Lock) => lock_workstation(),
                 Item::Other(Action::Flush(done)) => {
@@ -83,14 +99,17 @@ fn queue(tx: &InputSender, item: Item<Action>) {
 
 pub(crate) struct WindowsEmulation {
     input_tx: InputSender,
+    refused: Arc<AtomicBool>,
     repeat_task: Option<AbortHandle>,
     mac_keys: MacKeys,
 }
 
 impl WindowsEmulation {
     pub(crate) fn new() -> Result<Self, WindowsEmulationCreationError> {
+        let refused = Arc::new(AtomicBool::new(false));
         Ok(Self {
-            input_tx: spawn_input_thread(),
+            input_tx: spawn_input_thread(refused.clone()),
+            refused,
             repeat_task: None,
             mac_keys: MacKeys::default(),
         })
@@ -153,7 +172,14 @@ impl Emulation for WindowsEmulation {
         Ok(())
     }
 
-    async fn create(&mut self, _handle: EmulationHandle) {}
+    fn take_refused(&mut self) -> bool {
+        self.refused.swap(false, Ordering::Relaxed)
+    }
+
+    async fn create(&mut self, _handle: EmulationHandle) {
+        // left over from before the pointer went back
+        self.refused.store(false, Ordering::Relaxed);
+    }
 
     async fn destroy(&mut self, _handle: EmulationHandle) {}
 
@@ -233,6 +259,59 @@ fn send_input_safe(input: INPUT) {
             }
         }
         let _ = CloseDesktop(input_desktop);
+    }
+}
+
+fn cursor_pos() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
+}
+
+/// `SendInput` reports success even when Windows drops the input. It does so
+/// for a program without administrator rights while a UAC prompt or the lock
+/// screen is shown, or while a window of an administrator program has focus.
+fn input_is_blocked() -> bool {
+    unsafe {
+        match OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(DF_ALLOWOTHERACCOUNTHOOK),
+            false,
+            DESKTOP_ACCESS_FLAGS(DESKTOP_ACCESS_FOR_INPUT),
+        ) {
+            Ok(desktop) => {
+                let _ = CloseDesktop(desktop);
+            }
+            Err(_) => return true,
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        if pid == 0 || is_elevated(GetCurrentProcess()).unwrap_or(false) {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let elevated = is_elevated(process);
+        let _ = CloseHandle(process);
+        // not allowed to look: it has more rights than we do
+        elevated.unwrap_or(true)
+    }
+}
+
+unsafe fn is_elevated(process: HANDLE) -> windows::core::Result<bool> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0;
+        let result = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        result.map(|_| elevation.TokenIsElevated != 0)
     }
 }
 
@@ -391,5 +470,36 @@ fn lock_workstation() {
         } else {
             log::info!("WTSDisconnectSession succeeded (session {})", session_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// By hand, not as administrator, with an administrator window in focus:
+    /// `cargo test -p input-emulation -- --ignored`
+    #[test]
+    #[ignore = "needs an administrator window in focus"]
+    fn motion_under_an_administrator_window_is_reported() {
+        let refused = Arc::new(AtomicBool::new(false));
+        let tx = spawn_input_thread(refused.clone());
+        queue(&tx, Item::Motion { dx: 5, dy: 5 });
+        thread::sleep(Duration::from_millis(300));
+        assert!(refused.load(Ordering::Relaxed));
+    }
+
+    /// The opposite, with an ordinary window in focus: a pointer held at a
+    /// screen edge must stay.
+    #[test]
+    #[ignore = "needs an ordinary window in focus, moves the pointer"]
+    fn motion_against_a_screen_edge_is_not_refused() {
+        let refused = Arc::new(AtomicBool::new(false));
+        let tx = spawn_input_thread(refused.clone());
+        for _ in 0..3 {
+            queue(&tx, Item::Motion { dx: 0, dy: -9999 });
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!refused.load(Ordering::Relaxed));
     }
 }

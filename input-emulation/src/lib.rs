@@ -157,6 +157,12 @@ impl InputEmulation {
         }
     }
 
+    /// whether the system dropped the input since the last call: the pointer
+    /// is stuck here and should go back to where it came from
+    pub fn take_refused(&mut self) -> bool {
+        self.emulation.take_refused()
+    }
+
     pub async fn create(&mut self, handle: EmulationHandle) -> bool {
         if self.handles.insert(handle) {
             self.pressed_keys.insert(handle, HashSet::new());
@@ -238,6 +244,10 @@ trait Emulation: Send {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError>;
+    /// whether the system dropped the input since the last call
+    fn take_refused(&mut self) -> bool {
+        false
+    }
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
