@@ -35,7 +35,7 @@ use std::{
 };
 use tokio::sync::{
     Mutex,
-    mpsc::{self, Receiver, Sender},
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
     oneshot,
 };
 
@@ -465,39 +465,15 @@ fn get_events(
     Ok(())
 }
 
-fn create_event_tap<'a>(
+/// The function macOS calls for every input event. All input of the Mac
+/// waits for it, so it must never wait for another task.
+fn event_tap_callback(
     client_state: Arc<Mutex<InputCaptureState>>,
-    notify_tx: Sender<ProducerEvent>,
-    event_tx: Sender<(Position, CaptureEvent)>,
-) -> Result<CGEventTap<'a>, MacosCaptureCreationError> {
-    // Shared slot for the tap's mach port pointer. Stored as `usize`
-    // because raw pointers aren't `Send`, but the integer
-    // representation is — and CGEventTapEnable is documented as
-    // thread-safe. Set immediately after CGEventTap::new returns;
-    // read by the callback to recover from a TapDisabledByTimeout.
-    let tap_mach_port: Arc<OnceLock<usize>> = Arc::new(OnceLock::new());
-    let tap_mach_port_cb = Arc::clone(&tap_mach_port);
-
-    let cg_events_of_interest: Vec<CGEventType> = vec![
-        CGEventType::LeftMouseDown,
-        CGEventType::LeftMouseUp,
-        CGEventType::RightMouseDown,
-        CGEventType::RightMouseUp,
-        CGEventType::OtherMouseDown,
-        CGEventType::OtherMouseUp,
-        CGEventType::MouseMoved,
-        CGEventType::LeftMouseDragged,
-        CGEventType::RightMouseDragged,
-        CGEventType::OtherMouseDragged,
-        CGEventType::ScrollWheel,
-        CGEventType::KeyDown,
-        CGEventType::KeyUp,
-        CGEventType::FlagsChanged,
-    ];
-
-    let event_tap_callback = move |_proxy: CGEventTapProxy,
-                                   event_type: CGEventType,
-                                   cg_ev: &CGEvent| {
+    notify_tx: UnboundedSender<ProducerEvent>,
+    event_tx: UnboundedSender<(Position, CaptureEvent)>,
+    tap_mach_port_cb: Arc<OnceLock<usize>>,
+) -> impl Fn(CGEventTapProxy, CGEventType, &CGEvent) -> CallbackResult {
+    move |_proxy: CGEventTapProxy, event_type: CGEventType, cg_ev: &CGEvent| {
         log::trace!("Got event from tap: {event_type:?}");
         let mut state = client_state.blocking_lock();
         let mut capture_position = None;
@@ -545,7 +521,7 @@ fn create_event_tap<'a>(
                 state.current_pos = None;
             }
             notify_tx
-                .blocking_send(ProducerEvent::EventTapDisabled)
+                .send(ProducerEvent::EventTapDisabled)
                 .unwrap_or_else(|e| {
                     log::error!("Failed to send notification: {e}");
                 });
@@ -584,7 +560,7 @@ fn create_event_tap<'a>(
                     .unwrap_or_else(|e| log::warn!("{e}"));
                 res_events.push(CaptureEvent::Begin);
                 notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
+                    .send(ProducerEvent::Grab(new_pos))
                     .expect("Failed to send notification");
             }
         }
@@ -593,7 +569,7 @@ fn create_event_tap<'a>(
             res_events.iter().for_each(|e| {
                 // error must be ignored, since the event channel
                 // may already be closed when the InputCapture instance is dropped.
-                let _ = event_tx.blocking_send((pos, *e));
+                let _ = event_tx.send((pos, *e));
             });
             // Returning Drop should stop the event from being processed
             // but core fundation still returns the event
@@ -602,14 +578,45 @@ fn create_event_tap<'a>(
         } else {
             CallbackResult::Keep
         }
-    };
+    }
+}
+
+fn create_event_tap<'a>(
+    client_state: Arc<Mutex<InputCaptureState>>,
+    notify_tx: UnboundedSender<ProducerEvent>,
+    event_tx: UnboundedSender<(Position, CaptureEvent)>,
+) -> Result<CGEventTap<'a>, MacosCaptureCreationError> {
+    // Shared slot for the tap's mach port pointer. Stored as `usize`
+    // because raw pointers aren't `Send`, but the integer
+    // representation is — and CGEventTapEnable is documented as
+    // thread-safe. Set immediately after CGEventTap::new returns;
+    // read by the callback to recover from a TapDisabledByTimeout.
+    let tap_mach_port: Arc<OnceLock<usize>> = Arc::new(OnceLock::new());
+    let tap_mach_port_cb = Arc::clone(&tap_mach_port);
+
+    let cg_events_of_interest: Vec<CGEventType> = vec![
+        CGEventType::LeftMouseDown,
+        CGEventType::LeftMouseUp,
+        CGEventType::RightMouseDown,
+        CGEventType::RightMouseUp,
+        CGEventType::OtherMouseDown,
+        CGEventType::OtherMouseUp,
+        CGEventType::MouseMoved,
+        CGEventType::LeftMouseDragged,
+        CGEventType::RightMouseDragged,
+        CGEventType::OtherMouseDragged,
+        CGEventType::ScrollWheel,
+        CGEventType::KeyDown,
+        CGEventType::KeyUp,
+        CGEventType::FlagsChanged,
+    ];
 
     let tap = CGEventTap::new(
         CGEventTapLocation::Session,
         CGEventTapPlacement::HeadInsertEventTap,
         CGEventTapOptions::Default,
         cg_events_of_interest,
-        event_tap_callback,
+        event_tap_callback(client_state, notify_tx, event_tx, tap_mach_port_cb),
     )
     .map_err(|_| MacosCaptureCreationError::EventTapCreation)?;
 
@@ -634,8 +641,8 @@ fn create_event_tap<'a>(
 
 fn event_tap_thread(
     client_state: Arc<Mutex<InputCaptureState>>,
-    event_tx: Sender<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
+    event_tx: UnboundedSender<(Position, CaptureEvent)>,
+    notify_tx: UnboundedSender<ProducerEvent>,
     ready: std::sync::mpsc::Sender<Result<CFRunLoop, MacosCaptureCreationError>>,
     exit: oneshot::Sender<()>,
 ) {
@@ -686,13 +693,13 @@ fn event_tap_thread(
             CFRelease(hid_manager);
         }
         drop(Box::from_raw(
-            pointer_user_info as *mut Sender<ProducerEvent>,
+            pointer_user_info as *mut UnboundedSender<ProducerEvent>,
         ));
         CGDisplayRemoveReconfigurationCallback(display_reconfiguration_callback, display_user_info);
         // Reclaim the leaked sender Box so we don't leak a tokio
         // channel sender on every capture create/destroy cycle.
         drop(Box::from_raw(
-            display_user_info as *mut Sender<ProducerEvent>,
+            display_user_info as *mut UnboundedSender<ProducerEvent>,
         ));
     }
 
@@ -730,7 +737,7 @@ unsafe fn watch_pointer_removal(user_info: *mut c_void) -> *const c_void {
     manager
 }
 
-/// `user_info` is the boxed `Sender<ProducerEvent>` owned by
+/// `user_info` is the boxed `UnboundedSender<ProducerEvent>` owned by
 /// `event_tap_thread`, valid for as long as its run loop runs.
 extern "C" fn pointer_removed_callback(
     user_info: *mut c_void,
@@ -738,8 +745,8 @@ extern "C" fn pointer_removed_callback(
     _sender: *mut c_void,
     _device: *mut c_void,
 ) {
-    let sender = unsafe { &*(user_info as *const Sender<ProducerEvent>) };
-    if let Err(e) = sender.blocking_send(ProducerEvent::PointerRemoved) {
+    let sender = unsafe { &*(user_info as *const UnboundedSender<ProducerEvent>) };
+    if let Err(e) = sender.send(ProducerEvent::PointerRemoved) {
         log::warn!("failed to notify pointing device removal: {e}");
     }
 }
@@ -758,20 +765,20 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
     if user_info.is_null() {
         return;
     }
-    // SAFETY: user_info is a Box::into_raw of Sender<ProducerEvent>
+    // SAFETY: user_info is a Box::into_raw of UnboundedSender<ProducerEvent>
     // owned by `event_tap_thread`. It's valid for the lifetime of
     // that thread; the registration is removed before the box is
     // freed. The callback only fires while the run loop is running
     // on that thread, so we know the box is live here.
-    let sender = unsafe { &*(user_info as *const Sender<ProducerEvent>) };
-    if let Err(e) = sender.blocking_send(ProducerEvent::DisplayReconfigured) {
+    let sender = unsafe { &*(user_info as *const UnboundedSender<ProducerEvent>) };
+    if let Err(e) = sender.send(ProducerEvent::DisplayReconfigured) {
         log::warn!("failed to notify display reconfiguration: {e}");
     }
 }
 
 pub struct MacOSInputCapture {
-    event_rx: Receiver<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
+    event_rx: UnboundedReceiver<(Position, CaptureEvent)>,
+    notify_tx: UnboundedSender<ProducerEvent>,
     run_loop: CFRunLoop,
 }
 
@@ -780,8 +787,9 @@ impl MacOSInputCapture {
         request_macos_capture_permissions()?;
 
         let state = Arc::new(Mutex::new(InputCaptureState::new()?));
-        let (event_tx, event_rx) = mpsc::channel(32);
-        let (notify_tx, mut notify_rx) = mpsc::channel(32);
+        // unbounded: the event tap must never wait for a reader
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (tap_exit_tx, mut tap_exit_rx) = oneshot::channel();
 
@@ -822,7 +830,7 @@ impl MacOSInputCapture {
                         };
                         // not while holding the lock: the event tap needs it
                         if let Some(pos) = released {
-                            let _ = lost_tx.send((pos, CaptureEvent::Released)).await;
+                            let _ = lost_tx.send((pos, CaptureEvent::Released));
                         }
                     }
                     _ = &mut tap_exit_rx => break,
@@ -884,7 +892,7 @@ impl Capture for MacOSInputCapture {
         let notify_tx = self.notify_tx.clone();
         tokio::task::spawn_local(async move {
             log::debug!("creating capture, {pos}");
-            let _ = notify_tx.send(ProducerEvent::Create(pos)).await;
+            let _ = notify_tx.send(ProducerEvent::Create(pos));
             log::debug!("done !");
         });
         Ok(())
@@ -894,7 +902,7 @@ impl Capture for MacOSInputCapture {
         let notify_tx = self.notify_tx.clone();
         tokio::task::spawn_local(async move {
             log::debug!("destroying capture {pos}");
-            let _ = notify_tx.send(ProducerEvent::Destroy(pos)).await;
+            let _ = notify_tx.send(ProducerEvent::Destroy(pos));
             log::debug!("done !");
         });
         Ok(())
@@ -904,7 +912,7 @@ impl Capture for MacOSInputCapture {
         let notify_tx = self.notify_tx.clone();
         tokio::task::spawn_local(async move {
             log::debug!("notifying Release");
-            let _ = notify_tx.send(ProducerEvent::Release).await;
+            let _ = notify_tx.send(ProducerEvent::Release);
         });
         Ok(())
     }
@@ -1050,5 +1058,39 @@ mod tests {
         assert_eq!(at(Position::Right), (100.0 - RELEASE_INSET, 100.0));
         assert_eq!(at(Position::Top), (100.0, 100.0 + RELEASE_INSET));
         assert_eq!(at(Position::Bottom), (100.0, 100.0 - RELEASE_INSET));
+    }
+
+    /// 2026-12-28: the callback waited for room in a full queue while it
+    /// held the state lock, which the task that empties the queue needed.
+    #[test]
+    fn event_tap_never_waits_for_a_full_queue() {
+        let mut state = InputCaptureState::new().expect("displays");
+        state.current_pos = Some(Position::Bottom);
+        let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let callback = event_tap_callback(
+            Arc::new(Mutex::new(state)),
+            notify_tx,
+            event_tx,
+            Default::default(),
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
+            // a key, because a captured motion would move the real cursor
+            let key = CGEvent::new_keyboard_event(source, 0, true).expect("event");
+            for _ in 0..100 {
+                callback(std::ptr::null(), CGEventType::KeyDown, &key);
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the event tap is stuck");
+        let mut received = 0;
+        while event_rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, 100, "no input may be lost");
     }
 }
